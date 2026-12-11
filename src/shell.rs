@@ -1,6 +1,6 @@
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -50,6 +50,7 @@ struct State {
     kb_hook: Option<HHOOK>,
     hotkeys: HashMap<i32, String>,
     mods_down: Vec<u32>,
+    hotkey_retry_remaining: u32,
 }
 
 thread_local! {
@@ -129,7 +130,10 @@ pub fn run() {
         app().shell_hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
 
         SetTimer(Some(hwnd), TIMER_TRAY, 500, None);
-        register_triggers();
+        let failed = register_triggers_inner(false);
+        if !failed.is_empty() {
+            with(|s| s.hotkey_retry_remaining = 2);
+        }
         drain_commands();
 
         let mut msg = MSG::default();
@@ -248,6 +252,20 @@ fn on_tray_timer() {
                 tray_add();
                 with(|s| s.tray_phase += 1);
                 SetTimer(Some(hwnd), TIMER_TRAY, 15000, None);
+                let retries = with(|s| s.hotkey_retry_remaining);
+                if retries > 0 {
+                    let failed = register_triggers_inner(false);
+                    let retries = with(|s| {
+                        s.hotkey_retry_remaining = s.hotkey_retry_remaining.saturating_sub(1);
+                        s.hotkey_retry_remaining
+                    });
+                    if failed.is_empty() || retries == 0 {
+                        with(|s| s.hotkey_retry_remaining = 0);
+                        if !failed.is_empty() {
+                            tray_balloon(&format!("Could not register: {}.", failed.join(", ")));
+                        }
+                    }
+                }
             }
             _ => {
                 let _ = KillTimer(Some(hwnd), TIMER_TRAY);
@@ -275,6 +293,13 @@ fn drain_commands() {
 
 
 fn register_triggers() {
+    let failed = register_triggers_inner(true);
+    if failed.is_empty() {
+        with(|s| s.hotkey_retry_remaining = 0);
+    }
+}
+
+fn register_triggers_inner(notify_failures: bool) -> Vec<String> {
     let hwnd = with(|s| s.hwnd);
     let old: Vec<i32> = with(|s| s.hotkeys.drain().map(|(k, _)| k).collect());
     unsafe {
@@ -284,9 +309,14 @@ fn register_triggers() {
     }
     let triggers = lock(&app().settings).triggers.clone();
     let mut failed = Vec::new();
+    let mut assigned = HashSet::new();
     let mut id = HOTKEY_ID_BASE;
     for (action, spec) in triggers {
         if spec.trim().is_empty() || trigger::is_bios(&spec) {
+            continue;
+        }
+        let normalized = spec.trim().to_ascii_lowercase();
+        if !assigned.insert(normalized) {
             continue;
         }
         id += 1;
@@ -300,10 +330,11 @@ fn register_triggers() {
             failed.push(format!("{} ({spec})", app::action_label(&action)));
         }
     }
-    if !failed.is_empty() {
-        tray_balloon(&format!("Could not register: {}. Already used by another program?", failed.join(", ")));
+    if notify_failures && !failed.is_empty() {
+        tray_balloon(&format!("Could not register: {}.", failed.join(", ")));
     }
     update_bios_listener();
+    failed
 }
 
 
