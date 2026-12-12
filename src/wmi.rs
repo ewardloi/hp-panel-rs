@@ -1,15 +1,14 @@
-
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{anyhow, Context, Result};
-use windows::core::{Interface, BSTR, HSTRING, IUnknown, PCWSTR};
+use anyhow::{Context, Result, anyhow};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::Variant::*;
 use windows::Win32::System::Wmi::*;
+use windows::core::{BSTR, HSTRING, IUnknown, Interface, PCWSTR};
 
 pub fn com_init_mta() {
     unsafe {
@@ -134,7 +133,9 @@ impl Var {
                     let unk: Option<IUnknown> = if VARENUM(base) == VT_UNKNOWN {
                         (*a.punkVal).clone()
                     } else {
-                        (*a.pdispVal).as_ref().and_then(|d| d.cast::<IUnknown>().ok())
+                        (*a.pdispVal)
+                            .as_ref()
+                            .and_then(|d| d.cast::<IUnknown>().ok())
                     };
                     match unk.and_then(|u| u.cast::<IWbemClassObject>().ok()) {
                         Some(o) => Val::Obj(Obj(o)),
@@ -148,30 +149,52 @@ impl Var {
 }
 
 unsafe fn read_array(psa: *mut SAFEARRAY, base: u16) -> Val {
-    let lo = SafeArrayGetLBound(psa, 1).unwrap_or(0);
-    let hi = SafeArrayGetUBound(psa, 1).unwrap_or(-1);
-    let n = if hi >= lo { (hi - lo + 1) as usize } else { 0 };
-    let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
-    if n == 0 || SafeArrayAccessData(psa, &mut p).is_err() || p.is_null() {
-        return match VARENUM(base) {
-            VT_BSTR => Val::Strs(vec![]),
-            _ => Val::Bytes(vec![]),
-        };
-    }
-    let v = match VARENUM(base) {
-        VT_UI1 | VT_I1 => Val::Bytes(std::slice::from_raw_parts(p as *const u8, n).to_vec()),
-        VT_BSTR => {
-            let items = std::slice::from_raw_parts(p as *const BSTR, n);
-            Val::Strs(items.iter().map(|b| b.to_string()).collect())
+    unsafe {
+        let lo = SafeArrayGetLBound(psa, 1).unwrap_or(0);
+        let hi = SafeArrayGetUBound(psa, 1).unwrap_or(-1);
+        let n = if hi >= lo { (hi - lo + 1) as usize } else { 0 };
+        let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+        if n == 0 || SafeArrayAccessData(psa, &mut p).is_err() || p.is_null() {
+            return match VARENUM(base) {
+                VT_BSTR => Val::Strs(vec![]),
+                _ => Val::Bytes(vec![]),
+            };
         }
-        VT_I2 => Val::Ints(std::slice::from_raw_parts(p as *const i16, n).iter().map(|&x| x as i64).collect()),
-        VT_UI2 => Val::Ints(std::slice::from_raw_parts(p as *const u16, n).iter().map(|&x| x as i64).collect()),
-        VT_I4 | VT_INT => Val::Ints(std::slice::from_raw_parts(p as *const i32, n).iter().map(|&x| x as i64).collect()),
-        VT_UI4 | VT_UINT => Val::Ints(std::slice::from_raw_parts(p as *const u32, n).iter().map(|&x| x as i64).collect()),
-        _ => Val::Null,
-    };
-    let _ = SafeArrayUnaccessData(psa);
-    v
+        let v = match VARENUM(base) {
+            VT_UI1 | VT_I1 => Val::Bytes(std::slice::from_raw_parts(p as *const u8, n).to_vec()),
+            VT_BSTR => {
+                let items = std::slice::from_raw_parts(p as *const BSTR, n);
+                Val::Strs(items.iter().map(|b| b.to_string()).collect())
+            }
+            VT_I2 => Val::Ints(
+                std::slice::from_raw_parts(p as *const i16, n)
+                    .iter()
+                    .map(|&x| x as i64)
+                    .collect(),
+            ),
+            VT_UI2 => Val::Ints(
+                std::slice::from_raw_parts(p as *const u16, n)
+                    .iter()
+                    .map(|&x| x as i64)
+                    .collect(),
+            ),
+            VT_I4 | VT_INT => Val::Ints(
+                std::slice::from_raw_parts(p as *const i32, n)
+                    .iter()
+                    .map(|&x| x as i64)
+                    .collect(),
+            ),
+            VT_UI4 | VT_UINT => Val::Ints(
+                std::slice::from_raw_parts(p as *const u32, n)
+                    .iter()
+                    .map(|&x| x as i64)
+                    .collect(),
+            ),
+            _ => Val::Null,
+        };
+        let _ = SafeArrayUnaccessData(psa);
+        v
+    }
 }
 
 #[derive(Clone)]
@@ -193,7 +216,11 @@ impl Val {
             Val::Int(i) => Some(*i),
             Val::Bool(b) => Some(*b as i64),
             Val::Float(f) => Some(*f as i64),
-            Val::Str(s) => s.trim().parse::<i64>().ok().or_else(|| s.trim().parse::<f64>().ok().map(|f| f as i64)),
+            Val::Str(s) => s
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .or_else(|| s.trim().parse::<f64>().ok().map(|f| f as i64)),
             _ => None,
         }
     }
@@ -250,7 +277,11 @@ impl Obj {
         let mut v = Var::empty();
         let h = HSTRING::from(name);
         unsafe {
-            if self.0.Get(PCWSTR(h.as_ptr()), 0, &mut v.0, None, None).is_err() {
+            if self
+                .0
+                .Get(PCWSTR(h.as_ptr()), 0, &mut v.0, None, None)
+                .is_err()
+            {
                 return Val::Null;
             }
         }
@@ -267,7 +298,12 @@ impl Obj {
     }
 
     pub fn text(&self) -> String {
-        unsafe { self.0.GetObjectText(0).map(|b| b.to_string()).unwrap_or_default() }
+        unsafe {
+            self.0
+                .GetObjectText(0)
+                .map(|b| b.to_string())
+                .unwrap_or_default()
+        }
     }
 }
 
@@ -321,9 +357,16 @@ impl Wmi {
         unsafe {
             let mut o: Option<IWbemClassObject> = None;
             self.svc
-                .GetObject(&BSTR::from(name), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut o), None)
+                .GetObject(
+                    &BSTR::from(name),
+                    WBEM_GENERIC_FLAG_TYPE(0),
+                    None,
+                    Some(&mut o),
+                    None,
+                )
                 .with_context(|| format!("WMI class {name} not found"))?;
-            o.map(Obj).ok_or_else(|| anyhow!("WMI class {name} not found"))
+            o.map(Obj)
+                .ok_or_else(|| anyhow!("WMI class {name} not found"))
         }
     }
 
@@ -347,7 +390,8 @@ impl Wmi {
             cls.0
                 .GetMethod(PCWSTR(h.as_ptr()), 0, &mut inp, &mut out)
                 .with_context(|| format!("method {class}.{method} not found"))?;
-            let def = inp.ok_or_else(|| anyhow!("method {class}.{method} has no input parameters"))?;
+            let def =
+                inp.ok_or_else(|| anyhow!("method {class}.{method} has no input parameters"))?;
             Ok(Obj(def.SpawnInstance(0)?))
         }
     }
@@ -369,11 +413,18 @@ impl Wmi {
                 Some(&mut out),
                 None,
             )?;
-            out.map(Obj).ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as i32)))
+            out.map(Obj).ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as i32))
+            })
         }
     }
 
-    pub fn watch_events(&self, wql: &str, stop: &Arc<AtomicBool>, mut on_event: impl FnMut(&Obj)) -> Result<()> {
+    pub fn watch_events(
+        &self,
+        wql: &str,
+        stop: &Arc<AtomicBool>,
+        mut on_event: impl FnMut(&Obj),
+    ) -> Result<()> {
         unsafe {
             let e = self.svc.ExecNotificationQuery(
                 &BSTR::from("WQL"),
@@ -400,22 +451,24 @@ impl Wmi {
 }
 
 unsafe fn drain(e: &IEnumWbemClassObject) -> Result<Vec<Obj>> {
-    let mut out = Vec::new();
-    loop {
-        let mut items: [Option<IWbemClassObject>; 1] = [None];
-        let mut n: u32 = 0;
-        let hr = e.Next(WBEM_INFINITE, &mut items, &mut n);
-        if n == 0 {
-            if hr.is_err() {
-                return Err(windows::core::Error::from_hresult(hr).into());
+    unsafe {
+        let mut out = Vec::new();
+        loop {
+            let mut items: [Option<IWbemClassObject>; 1] = [None];
+            let mut n: u32 = 0;
+            let hr = e.Next(WBEM_INFINITE, &mut items, &mut n);
+            if n == 0 {
+                if hr.is_err() {
+                    return Err(windows::core::Error::from_hresult(hr).into());
+                }
+                break;
             }
-            break;
+            if let Some(o) = items[0].take() {
+                out.push(Obj(o));
+            }
         }
-        if let Some(o) = items[0].take() {
-            out.push(Obj(o));
-        }
+        Ok(out)
     }
-    Ok(out)
 }
 
 pub fn hresult_of(e: &anyhow::Error) -> Option<i32> {
